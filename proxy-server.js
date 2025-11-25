@@ -17,6 +17,9 @@ class ProxyServer {
     this.logDirectory = options.logDirectory || './logs';
     this.maxLogFiles = options.maxLogFiles || 1000; // Maximum log files to keep
     this.compressLogs = options.compressLogs || false; // Compress old log files
+    
+    // Security configuration
+    this.secure = options.secure === true; // Default: false (insecure/don't verify SSL)
 
     // Create logs directory if it doesn't exist
     if (this.enableFileLogging) {
@@ -128,6 +131,7 @@ class ProxyServer {
     // Custom request interceptor to log headers and body
     const requestLogger = async (proxyReq, req, res) => {
       const requestId = this.generateRequestId(req);
+      req.startTime = Date.now();
 
       // Store request ID for response logging
       req.requestId = requestId;
@@ -150,6 +154,27 @@ class ProxyServer {
       }
 
       console.log('======================\n');
+
+      // Restream parsed body
+      if (req.body && Object.keys(req.body).length > 0) {
+        const contentType = req.get('Content-Type');
+        let bodyData;
+
+        if (contentType && contentType.includes('application/json')) {
+          bodyData = JSON.stringify(req.body);
+        } else if (contentType && contentType.includes('application/x-www-form-urlencoded')) {
+          const searchParams = new URLSearchParams();
+          for (const key in req.body) {
+             searchParams.append(key, req.body[key]);
+          }
+          bodyData = searchParams.toString();
+        }
+        
+        if (bodyData) {
+            proxyReq.setHeader('Content-Length', Buffer.byteLength(bodyData));
+            proxyReq.write(bodyData);
+        }
+      }
 
       // Save request to file
       if (this.enableFileLogging) {
@@ -282,7 +307,7 @@ STREAM DATA:
         const originalWrite = res.write;
         const originalEnd = res.end;
 
-        res.write = async function(chunk, encoding) {
+        res.write = function(chunk, encoding) {
           if (chunk) {
             const chunkStr = chunk.toString('utf8');
             totalBytes += chunk.length;
@@ -312,31 +337,44 @@ STREAM DATA:
                 }
               });
 
-              // Log to file
+              // Log to file asynchronously without blocking
               if (this.enableFileLogging && sseEventLog) {
-                await this.appendToStreamLog(requestId, sseEventLog, 'sse_event');
+                const self = this;
+                setImmediate(function() {
+                  self.appendToStreamLog(requestId, sseEventLog, 'sse_event').catch(err =>
+                    console.error('Failed to log SSE event:', err.message)
+                  );
+                });
               }
             } else {
               // For other streaming content, log the raw data
               console.log(`📦 Chunk (${chunk.length} bytes): ${chunkStr.substring(0, 200)}${chunkStr.length > 200 ? '...' : ''}`);
 
               if (this.enableFileLogging) {
-                await this.appendToStreamLog(requestId, `Chunk (${chunk.length} bytes): ${chunkStr}`, 'chunk');
+                const self = this;
+                setImmediate(function() {
+                  self.appendToStreamLog(requestId, `Chunk (${chunk.length} bytes): ${chunkStr}`, 'chunk').catch(err =>
+                    console.error('Failed to log chunk:', err.message)
+                  );
+                });
               }
             }
           }
-          return originalWrite.call(this, chunk, encoding);
+          return originalWrite.call(res, chunk, encoding);
         }.bind(this);
 
-        res.end = async function(chunk, encoding) {
+        res.end = function(chunk, encoding) {
           console.log(`\n=== STREAM COMPLETED ===`);
           console.log(`Total events: ${eventCount}`);
           console.log(`Total bytes: ${totalBytes}`);
           console.log('========================\n');
 
-          // Log stream completion to file
+          // Log stream completion to file asynchronously without blocking response
           if (this.enableFileLogging) {
-            const completionLog = `STREAM COMPLETED
+            const self = this;
+            setImmediate(async function() {
+              try {
+                const completionLog = `STREAM COMPLETED
 Request ID: ${requestId}
 End Time: ${new Date().toISOString()}
 Total Events: ${eventCount}
@@ -345,52 +383,57 @@ Streaming Type: ${isSSE ? 'Server-Sent Events' : 'Chunked Transfer'}
 
 ---`;
 
-            await this.appendToStreamLog(requestId, completionLog, 'stream_end');
+                await self.appendToStreamLog(requestId, completionLog, 'stream_end');
 
-            // Save complete response summary as JSON
-            const responseSummary = {
-              requestId,
-              timestamp: new Date().toISOString(),
-              type: 'streaming_response',
-              statusCode: proxyRes.statusCode,
-              statusMessage: proxyRes.statusMessage,
-              httpVersion: proxyRes.httpVersion,
-              headers: proxyRes.headers,
-              contentType,
-              streaming: {
-                type: isSSE ? 'sse' : 'chunked',
-                totalEvents: eventCount,
-                totalBytes: totalBytes,
-                duration: Date.now() - (req.startTime || Date.now())
+                // Save complete response summary as JSON
+                const responseSummary = {
+                  requestId,
+                  timestamp: new Date().toISOString(),
+                  type: 'streaming_response',
+                  statusCode: proxyRes.statusCode,
+                  statusMessage: proxyRes.statusMessage,
+                  httpVersion: proxyRes.httpVersion,
+                  headers: proxyRes.headers,
+                  contentType,
+                  streaming: {
+                    type: isSSE ? 'sse' : 'chunked',
+                    totalEvents: eventCount,
+                    totalBytes: totalBytes,
+                    duration: Date.now() - (req.startTime || Date.now())
+                  }
+                };
+
+                await self.writeLogFile(`${requestId}_response_summary.json`, JSON.stringify(responseSummary, null, 2), 'responses');
+              } catch (error) {
+                console.error('❌ Failed to log stream completion:', error.message);
               }
-            };
-
-            await this.writeLogFile(`${requestId}_response_summary.json`, JSON.stringify(responseSummary, null, 2), 'responses');
+            });
           }
 
+          // CRITICAL: Send response to client immediately without waiting for logging
           if (chunk) {
-            return originalEnd.call(this, chunk, encoding);
+            return originalEnd.call(res, chunk, encoding);
           } else {
-            return originalEnd.call(this);
+            return originalEnd.call(res);
           }
         }.bind(this);
 
       } else {
-        // For non-streaming responses, use the original buffering approach
+        // For non-streaming responses, collect data without blocking delivery
         let responseBody = Buffer.alloc(0);
         const originalWrite = res.write;
         const originalEnd = res.end;
         const chunks = [];
 
-        // Intercept response data
+        // Intercept response data but don't block the flow
         res.write = function(chunk, encoding) {
           if (chunk) {
             chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, encoding));
           }
-          return originalWrite.call(this, chunk, encoding);
+          return originalWrite.call(res, chunk, encoding);
         };
 
-        res.end = function(chunk, encoding) {
+        res.end = async function(chunk, encoding) {
           if (chunk) {
             chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, encoding));
           }
@@ -398,98 +441,100 @@ Streaming Type: ${isSSE ? 'Server-Sent Events' : 'Chunked Transfer'}
           // Combine all chunks
           responseBody = Buffer.concat(chunks);
 
-          // Log response body if present
-          if (responseBody.length > 0) {
-            console.log('\n--- RESPONSE BODY ---');
-
-            // Try to decompress if compressed
-            const contentEncoding = proxyRes.headers['content-encoding'];
-            const contentType = proxyRes.headers['content-type'] || '';
-
-            decompressBody(responseBody, contentEncoding).then(decompressedBody => {
-              try {
-                // Try to parse as JSON first
-                if (contentType.includes('application/json')) {
-                  const jsonData = JSON.parse(decompressedBody.toString());
-                  console.log(JSON.stringify(jsonData, null, 2));
-                } else if (contentType.includes('text/') || contentType.includes('application/xml')) {
-                  // Log text content directly
-                  console.log(decompressedBody.toString('utf8'));
-                } else {
-                  // For binary content, show size and type
-                  console.log(`Binary data (${decompressedBody.length} bytes) - Content-Type: ${contentType}`);
-                }
-              } catch (error) {
-                // If parsing fails, show as text if possible
-                const textContent = decompressedBody.toString('utf8');
-                if (textContent && textContent.length > 0 && /^[\x20-\x7E\s]*$/.test(textContent)) {
-                  console.log(textContent);
-                } else {
-                  console.log(`Binary data (${decompressedBody.length} bytes) - Content-Type: ${contentType}`);
-                }
-              }
-            }).catch(() => {
-              console.log(`Raw data (${responseBody.length} bytes) - Content-Type: ${contentType}`);
-            });
-          } else {
-            console.log('\n--- RESPONSE BODY ---');
-            console.log('No response body content');
-          }
-
-          console.log('\n=== RESPONSE COMPLETED ===\n');
-
-          // Save response to file
-          if (this.enableFileLogging) {
-            const responseData = {
-              requestId,
-              timestamp: new Date().toISOString(),
-              type: 'response',
-              statusCode: proxyRes.statusCode,
-              statusMessage: proxyRes.statusMessage,
-              httpVersion: proxyRes.httpVersion,
-              headers: proxyRes.headers,
-              contentType,
-              contentEncoding: proxyRes.headers['content-encoding'],
-              contentLength: proxyRes.headers['content-length'],
-              bodySize: responseBody.length,
-              duration: Date.now() - (req.startTime || Date.now())
-            };
-
-            // Process body for file logging
+          // Process and log response asynchronously without blocking
+          const self = this;
+          setImmediate(async function() {
             try {
-              const contentEncoding = proxyRes.headers['content-encoding'];
-              decompressBody(responseBody, contentEncoding).then(decompressedBody => {
-                let processedBody = null;
+              // Log response body if present
+              if (responseBody.length > 0) {
+                console.log('\n--- RESPONSE BODY ---');
 
-                if (responseBody.length > 0) {
+                // Try to decompress if compressed
+                const contentEncoding = proxyRes.headers['content-encoding'];
+                const contentType = proxyRes.headers['content-type'] || '';
+
+                const decompressedBody = await decompressBody(responseBody, contentEncoding);
+
+                try {
+                  // Try to parse as JSON first
                   if (contentType.includes('application/json')) {
-                    try {
-                      processedBody = JSON.parse(decompressedBody.toString());
-                    } catch (e) {
-                      processedBody = decompressedBody.toString('utf8');
-                    }
+                    const jsonData = JSON.parse(decompressedBody.toString());
+                    console.log(JSON.stringify(jsonData, null, 2));
                   } else if (contentType.includes('text/') || contentType.includes('application/xml')) {
-                    processedBody = decompressedBody.toString('utf8');
+                    // Log text content directly
+                    console.log(decompressedBody.toString('utf8'));
                   } else {
-                    // For binary content, store as base64
-                    processedBody = {
-                      type: 'binary',
-                      size: decompressedBody.length,
-                      contentType,
-                      data: responseBody.length < 10000 ?
-                        decompressedBody.toString('base64').substring(0, 1000) + '...' :
-                        'Binary data too large to display'
-                    };
+                    // For binary content, show size and type
+                    console.log(`Binary data (${decompressedBody.length} bytes) - Content-Type: ${contentType}`);
+                  }
+                } catch (error) {
+                  // If parsing fails, show as text if possible
+                  const textContent = decompressedBody.toString('utf8');
+                  if (textContent && textContent.length > 0 && /^[\x20-\x7E\s]*$/.test(textContent)) {
+                    console.log(textContent);
+                  } else {
+                    console.log(`Binary data (${decompressedBody.length} bytes) - Content-Type: ${contentType}`);
                   }
                 }
+              } else {
+                console.log('\n--- RESPONSE BODY ---');
+                console.log('No response body content');
+              }
 
-                responseData.body = processedBody;
+              console.log('\n=== RESPONSE COMPLETED ===\n');
 
-                // Save as JSON
-                this.writeLogFile(`${requestId}_response.json`, JSON.stringify(responseData, null, 2), 'responses');
+              // Save response to file asynchronously
+              if (self.enableFileLogging) {
+                const responseData = {
+                  requestId,
+                  timestamp: new Date().toISOString(),
+                  type: 'response',
+                  statusCode: proxyRes.statusCode,
+                  statusMessage: proxyRes.statusMessage,
+                  httpVersion: proxyRes.httpVersion,
+                  headers: proxyRes.headers,
+                  contentType,
+                  contentEncoding: proxyRes.headers['content-encoding'],
+                  contentLength: proxyRes.headers['content-length'],
+                  bodySize: responseBody.length,
+                  duration: Date.now() - (req.startTime || Date.now())
+                };
 
-                // Save as human-readable log
-                const readableLog = `RESPONSE: ${proxyRes.statusCode} ${proxyRes.statusMessage || ''}
+                // Process body for file logging
+                try {
+                  const contentEncoding = proxyRes.headers['content-encoding'];
+                  const decompressedBody = await decompressBody(responseBody, contentEncoding);
+                  let processedBody = null;
+
+                  if (responseBody.length > 0) {
+                    if (contentType.includes('application/json')) {
+                      try {
+                        processedBody = JSON.parse(decompressedBody.toString());
+                      } catch (e) {
+                        processedBody = decompressedBody.toString('utf8');
+                      }
+                    } else if (contentType.includes('text/') || contentType.includes('application/xml')) {
+                      processedBody = decompressedBody.toString('utf8');
+                    } else {
+                      // For binary content, store as base64
+                      processedBody = {
+                        type: 'binary',
+                        size: decompressedBody.length,
+                        contentType,
+                        data: responseBody.length < 10000 ?
+                          decompressedBody.toString('base64').substring(0, 1000) + '...' :
+                          'Binary data too large to display'
+                      };
+                    }
+                  }
+
+                  responseData.body = processedBody;
+
+                  // Save as JSON
+                  await self.writeLogFile(`${requestId}_response.json`, JSON.stringify(responseData, null, 2), 'responses');
+
+                  // Save as human-readable log
+                  const readableLog = `RESPONSE: ${proxyRes.statusCode} ${proxyRes.statusMessage || ''}
 Request ID: ${requestId}
 Timestamp: ${new Date().toISOString()}
 Content-Type: ${contentType}
@@ -508,29 +553,23 @@ ${processedBody ?
 ---
 `;
 
-                this.writeLogFile(`${requestId}_response.log`, readableLog, 'responses');
-              }).catch(() => {
-                // If decompression fails, save raw data
-                responseData.body = {
-                  type: 'raw',
-                  size: responseBody.length,
-                  error: 'Failed to decompress/parse body'
-                };
-
-                this.writeLogFile(`${requestId}_response.json`, JSON.stringify(responseData, null, 2), 'responses');
-              });
+                  await self.writeLogFile(`${requestId}_response.log`, readableLog, 'responses');
+                } catch (error) {
+                  console.error('❌ Failed to process response body for file logging:', error.message);
+                }
+              }
             } catch (error) {
-              console.error('❌ Failed to process response body for file logging:', error.message);
+              console.error('❌ Error in async response processing:', error.message);
             }
-          }
+          });
 
-          // Ensure response is properly sent to client
+          // CRITICAL: Send response to client immediately without waiting for logging
           if (chunk) {
-            return originalEnd.call(this, chunk, encoding);
+            return originalEnd.call(res, chunk, encoding);
           } else {
-            return originalEnd.call(this);
+            return originalEnd.call(res);
           }
-        };
+        }.bind(this);
       }
     };
 
@@ -538,7 +577,7 @@ ${processedBody ?
     const proxyOptions = {
       target: this.targetBaseUrl,
       changeOrigin: true,
-      secure: false, // Set to true if target uses valid SSL
+      secure: this.secure, // Set based on configuration (default: false)
       followRedirects: true, // Follow HTTP redirects
       logLevel: 'debug',
       onProxyReq: requestLogger,
@@ -693,12 +732,18 @@ if (require.main === module) {
     enableFileLogging: true,
     logDirectory: './logs',
     maxLogFiles: 1000,
-    compressLogs: false
+    compressLogs: false,
+    secure: false // Default to false
   };
 
   // Check for --no-file-logging flag
   if (args.includes('--no-file-logging')) {
     options.enableFileLogging = false;
+  }
+
+  // Check for --secure flag (enable SSL verification)
+  if (args.includes('--secure')) {
+    options.secure = true;
   }
 
   // Parse custom log directory
@@ -716,6 +761,7 @@ if (require.main === module) {
   console.log('🔧 Starting proxy server...');
   console.log(`🎯 Target: ${targetBaseUrl}`);
   console.log(`🌐 Port: ${port}`);
+  console.log(`🔒 SSL Verification: ${options.secure ? 'Enabled' : 'Disabled (Insecure)'}`);
   console.log(`📁 File Logging: ${options.enableFileLogging ? 'Enabled' : 'Disabled'}`);
   if (options.enableFileLogging) {
     console.log(`📂 Log Directory: ${options.logDirectory}`);
